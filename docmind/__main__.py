@@ -2,6 +2,7 @@
 
 import argparse
 import sys
+from time import perf_counter
 
 from . import __version__
 from .chunking import DEFAULT_OVERLAP, DEFAULT_SIZE, chunk_document
@@ -18,6 +19,37 @@ def source_label(block: TextBlock) -> str:
     return f"Строка {block.line}"
 
 
+def run_embeddings(args: argparse.Namespace) -> int:
+    from .documents import DocumentError, load_document
+    from .embeddings import Embedder, EmbeddingError, cosine_similarity
+
+    start = perf_counter()
+    model = Embedder()
+    try:
+        if args.command == "embed":
+            vector = model.embed_query(args.text) if args.query else model.embed_text(args.text)
+            print("Первые 5 координат:", *(f"{x:.5f}" for x in vector[:5]))
+        elif args.command == "compare":
+            vector = model.embed_query(args.query)
+            score = cosine_similarity(vector, model.embed_text(args.passage))
+            print(f"Косинусное сходство: {score:.5f}")
+        else:
+            doc = load_document(args.path)
+            chunks = chunk_document(doc, args.chunk_size, args.chunk_overlap)
+            count = 0
+            for result in model.embed_chunks(chunks):
+                count += 1
+                vector = result.vector
+            if not count:
+                raise ValueError("Нет фрагментов для обработки.")
+            print(f"Файл: {doc.filename}\nВекторов: {count}")
+    except (DocumentError, EmbeddingError, ValueError) as exc:
+        print(f"Ошибка: {exc}", file=sys.stderr)
+        return 1
+    print(f"Размерность: {len(vector)} | CPU | Время: {perf_counter() - start:.3f} с")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="python -m docmind")
     commands = parser.add_subparsers(dest="command")
@@ -28,12 +60,22 @@ def main() -> int:
         description="Без --show выводится только сводка. Размеры задаются в символах.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    chunk.add_argument("path", help="Путь к PDF, DOCX или TXT")
-    chunk.add_argument("--chunk-size", type=int, default=DEFAULT_SIZE, help="Максимум символов")
-    chunk.add_argument("--chunk-overlap", type=int, default=DEFAULT_OVERLAP,
-                       help="Перекрытие от 0 до размера чанка минус один")
+    embed = commands.add_parser("embed", help="Получить локальный вектор текста")
+    embed.add_argument("text", help="Текст для E5")
+    embed.add_argument("--query", action="store_true", help="Кодировать как запрос")
+    compare = commands.add_parser("compare", help="Сравнить запрос с фрагментом")
+    compare.add_argument("query", help="Поисковый запрос")
+    compare.add_argument("passage", help="Текст для сравнения")
+    doc = commands.add_parser("embed-doc", help="Вычислить векторы чанков документа")
+    for command in (chunk, doc):
+        command.add_argument("path", help="Путь к PDF, DOCX или TXT")
+        command.add_argument("--chunk-size", type=int, default=DEFAULT_SIZE, help="Максимум символов")
+        command.add_argument("--chunk-overlap", type=int, default=DEFAULT_OVERLAP,
+                             help="Перекрытие от 0 до размера чанка минус один")
     chunk.add_argument("--show", type=int, metavar="N", help="Показать чанк с номером N от 1")
     args = parser.parse_args()
+    if args.command in {"embed", "compare", "embed-doc"}:
+        return run_embeddings(args)
     if args.command is None:
         print(f"DocMind AI v{__version__}")
         return 0
