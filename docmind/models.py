@@ -27,3 +27,29 @@ class Document:
     @property
     def char_count(self) -> int:
         return len(self.text)
+
+
+@dataclass(frozen=True)
+class TextChunk:
+    """Фрагмент исходного блока с координатами среза [start:end]."""
+
+    chunk_id: str
+    document_id: str
+    filename: str
+    number: int
+    block_number: int
+    source: TextBlock
+    start: int
+    end: int
+
+    @property
+    def text(self) -> str:
+        return self.source.text[self.start:self.end]
+
+    @property
+    def page(self) -> int | None:
+        return self.source.page
+
+    @property
+    def char_count(self) -> int:
+        return self.end - self.start

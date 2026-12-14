@@ -4,6 +4,18 @@ import argparse
 import sys
 
 from . import __version__
+from .chunking import DEFAULT_OVERLAP, DEFAULT_SIZE, chunk_document
+from .models import TextBlock
+
+
+def source_label(block: TextBlock) -> str:
+    if block.page:
+        return f"Страница {block.page}"
+    if block.paragraph:
+        return f"Абзац {block.paragraph}"
+    if block.table:
+        return f"Таблица {block.table}, строка {block.row}"
+    return f"Строка {block.line}"
 
 
 def main() -> int:
@@ -11,6 +23,16 @@ def main() -> int:
     commands = parser.add_subparsers(dest="command")
     extract = commands.add_parser("extract", help="Извлечь текст из PDF, DOCX или TXT")
     extract.add_argument("path", help="Путь к документу")
+    chunk = commands.add_parser(
+        "chunk", help="Разделить документ на чанки",
+        description="Без --show выводится только сводка. Размеры задаются в символах.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    chunk.add_argument("path", help="Путь к PDF, DOCX или TXT")
+    chunk.add_argument("--chunk-size", type=int, default=DEFAULT_SIZE, help="Максимум символов")
+    chunk.add_argument("--chunk-overlap", type=int, default=DEFAULT_OVERLAP,
+                       help="Перекрытие от 0 до размера чанка минус один")
+    chunk.add_argument("--show", type=int, metavar="N", help="Показать чанк с номером N от 1")
     args = parser.parse_args()
     if args.command is None:
         print(f"DocMind AI v{__version__}")
@@ -27,20 +49,33 @@ def main() -> int:
         print(f"Ошибка: {exc}", file=sys.stderr)
         return 1
 
+    if args.command == "chunk":
+        selected = None
+        count = 0
+        try:
+            for item in chunk_document(document, args.chunk_size, args.chunk_overlap):
+                count = item.number
+                if count == args.show:
+                    selected = item
+        except ValueError as exc:
+            chunk.error(str(exc))
+        if args.show is not None and selected is None:
+            chunk.error(f"Укажите номер чанка от 1 до {count}.")
+        print(f"Файл: {document.filename}\nЧанков: {count}")
+        if selected:
+            print(f"Чанк {selected.number} | {source_label(selected.source)}")
+            print(f"ID документа: {selected.document_id}")
+            print(f"ID чанка: {selected.chunk_id}")
+            print(f"Блок: {selected.block_number} | Срез: [{selected.start}:{selected.end}]")
+            print(f"Символов: {selected.char_count}\n{selected.text}")
+        return 0
+
     print(f"Файл: {document.filename}")
     print(f"Формат: {document.format.upper()}")
     print(f"Размер: {document.size_bytes} байт")
     print(f"Символов: {document.char_count}")
     for block in document.blocks:
-        if block.page:
-            label = f"Страница {block.page}"
-        elif block.paragraph:
-            label = f"Абзац {block.paragraph}"
-        elif block.table:
-            label = f"Таблица {block.table}, строка {block.row}"
-        else:
-            label = f"Строка {block.line}"
-        print(f"\n[{label}]\n{block.text}")
+        print(f"\n[{source_label(block)}]\n{block.text}")
     return 0
 
 
