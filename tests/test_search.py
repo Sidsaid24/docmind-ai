@@ -137,3 +137,40 @@ def test_missing_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     monkeypatch.setattr(sys, "argv", ["docmind", "index", "data/missing.txt"])
     assert main() == 1
     assert "Файл не найден" in capsys.readouterr().err
+
+
+def test_document_scope(store: ChromaStore) -> None:
+    model = Embedder(Encoder())
+    for name, content in [("a.txt", "А\nА"), ("b.txt", "Б"), ("c.txt", "В")]:
+        path = store.root / name
+        path.write_text(content, encoding="utf-8")
+        index_document(path, store, model)
+    assert store.document_counts() == {"a.txt": 2, "b.txt": 1, "c.txt": 1}
+    assert search_documents("А", store, model, 1, sources=[])[0].path == "a.txt"
+    assert search_documents("А", store, model, 1, sources=["c.txt"])[0].path == "c.txt"
+    hits = search_documents("А", store, model, sources=["c.txt", "b.txt"])
+    assert [h.path for h in hits] == ["b.txt", "c.txt"]
+    store.remove("b.txt")
+    assert store.document_counts() == {"a.txt": 2, "c.txt": 1}
+    assert (store.root / "b.txt").read_text(encoding="utf-8") == "Б"
+    with pytest.raises(ValueError, match="нет в индексе"):
+        search_documents("А", store, model, sources=["b.txt"])
+
+
+def test_cli_scope(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                   capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(embeddings, "_LocalE5", Encoder)
+    Path("data").mkdir()
+    for name, content in [("a.txt", "А"), ("b.txt", "Б")]:
+        path = Path("data") / name
+        path.write_text(content, encoding="utf-8")
+        monkeypatch.setattr(sys, "argv", ["docmind", "index", str(path)])
+        assert main() == 0
+    monkeypatch.setattr(sys, "argv", ["docmind", "list"])
+    assert main() == 0
+    assert "a.txt | TXT | Чанков: 1" in capsys.readouterr().out
+    monkeypatch.setattr(sys, "argv", ["docmind", "search", "А", "--document", "data/b.txt"])
+    assert main() == 0
+    output = capsys.readouterr().out
+    assert "b.txt" in output and "a.txt" not in output

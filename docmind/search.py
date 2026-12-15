@@ -21,6 +21,7 @@ class SearchResult:
 
 def search_documents(
     query: str, store: ChromaStore, model: Embedder, top_k: int = 5,
+    *, sources: list[str] | None = None,
 ) -> list[SearchResult]:
     if not isinstance(query, str) or not query.strip():
         raise ValueError("Введите непустой запрос.")
@@ -28,7 +29,7 @@ def search_documents(
         raise ValueError("Укажите --top-k от 1 до 20.")
     if not store.active:
         return []
-    data = store.query(model.embed_query(query), top_k)
+    data = store.query(model.embed_query(query), top_k, sources)
     hits = []
     for text, meta, distance in zip(
         data["documents"][0], data["metadatas"][0], data["distances"][0], strict=True,

@@ -18,7 +18,7 @@ APP = Path(__file__).resolve().parents[1] / "app.py"
 def app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AppTest:
     monkeypatch.chdir(tmp_path)
     store = Mock(root=tmp_path / "data", active={})
-    store.count.side_effect = lambda: len(store.active)
+    store.document_counts.side_effect = lambda: dict.fromkeys(store.active, 1)
     monkeypatch.setattr(storage, "ChromaStore", Mock(return_value=store))
     monkeypatch.setattr(embeddings, "Embedder", Mock())
     monkeypatch.setattr(ollama, "check_model", Mock())
@@ -85,7 +85,7 @@ def test_unavailable(app: AppTest) -> None:
     app.button(key="refresh").click().run()
     app.chat_input[0].set_value("Когда?").run()
     assert any("недостаточно" in t.value for t in app.text)
-    assert not app.expander
+    assert not any(e.label.startswith("Источники") for e in app.expander)
 
 
 def test_local_web(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -105,3 +105,59 @@ def test_local_web(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert not ui.exception and not ui.error
     assert any("17" in t.value for t in ui.text)
     assert any("Клуб.txt · Строка 1" in t.value for t in ui.text)
+
+
+def test_multiple_uploads(app: AppTest) -> None:
+    def add(name: str, data: bytes, store: Mock, model: Mock) -> int:
+        if not data:
+            raise DocumentError("Пустой файл")
+        store.active[name] = name
+        return 1
+
+    uploads.index_upload.side_effect = add
+    app.run()
+    app.file_uploader[0].set_value([
+        ("a.txt", b"a", "text/plain"), ("bad.txt", b"", "text/plain"),
+        ("b.txt", b"b", "text/plain"),
+    ]).run()
+    app.button(key="index").click().run()
+    assert not app.exception
+    assert len(app.success) == 2 and app.error[0].value == "Пустой файл"
+    assert [m.value for m in app.metric] == ["2", "2"]
+    assert app.multiselect[0].options == ["a.txt", "b.txt"]
+    assert any("TXT" in c.value for c in app.caption)
+
+
+def test_confirm_and_scope(app: AppTest) -> None:
+    db = storage.ChromaStore.return_value
+    db.active.update({"a.pdf": "first", "b.txt": "second"})
+    db.remove.side_effect = db.active.pop
+    app.run()
+    app.multiselect[0].set_value(["a.pdf", "b.txt"]).run()
+    app.selectbox(key="target").select("a.pdf").run()
+    db.remove.assert_not_called()
+    app.button(key="remove_first").click().run()
+    assert not app.exception
+    db.remove.assert_called_once_with("a.pdf")
+    assert [m.value for m in app.metric] == ["1", "1"]
+    assert app.multiselect[0].value == ["b.txt"]
+    app.chat_input[0].set_value("Что известно?").run()
+    assert search.search_documents.call_args.kwargs["sources"] == ["b.txt"]
+    app.selectbox(key="target").select("b.txt").run()
+    app.button(key="remove_second").click().run()
+    assert not app.exception and app.chat_input[0].disabled
+    assert [m.value for m in app.metric] == ["0", "0"]
+
+
+def test_search_without_ollama(app: AppTest) -> None:
+    storage.ChromaStore.return_value.active.update({"a.pdf": "first", "b.txt": "second"})
+    hit = search.SearchResult("a.pdf", "doc", "cid", 1, 0, 4, TextBlock("Тест", page=7), .9)
+    search.search_documents.return_value = [hit]
+    app.run()
+    app.radio[0].set_value("Поиск").run()
+    app.multiselect[0].set_value(["a.pdf"]).run()
+    app.chat_input[0].set_value("Запрос").run()
+    assert not app.exception
+    assert search.search_documents.call_args.kwargs["sources"] == ["a.pdf"]
+    rag.answer_question.assert_not_called()
+    assert any("Страница 7" in t.value and "Тест" in t.value for t in app.text)

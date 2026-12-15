@@ -75,10 +75,17 @@ def run_index_command(args: argparse.Namespace) -> int:
             elif args.command == "remove":
                 store.remove(source_key(args.path, store.root))
                 print("Документ удалён из индекса. Исходный файл сохранён.")
+            elif args.command == "list":
+                counts = store.document_counts()
+                if not counts:
+                    print("Индекс пуст. Добавьте документ командой index.")
+                for key, count in counts.items():
+                    print(f"{key} | {Path(key).suffix[1:].upper()} | Чанков: {count}")
             elif args.command == "stats":
                 print(f"Документов: {len(store.active)} | Чанков: {store.count()}")
             else:
-                hits = search_documents(args.query, store, Embedder(), args.top_k)
+                keys = [source_key(path, store.root) for path in args.document]
+                hits = search_documents(args.query, store, Embedder(), args.top_k, sources=keys)
                 if not hits:
                     print("Индекс пуст. Добавьте документ командой index.")
                     return 0
@@ -130,6 +137,9 @@ def main() -> int:
     for command in (search, ask):
         command.add_argument("query", help="Поисковый запрос")
         command.add_argument("--top-k", type=int, default=5, help="Число результатов от 1 до 20")
+        command.add_argument("--document", action="append", default=[], metavar="PATH",
+                             help="Искать в файле из data/. Можно повторять.")
+    commands.add_parser("list", help="Перечислить документы индекса")
     commands.add_parser("stats", help="Показать размер индекса")
     remove = commands.add_parser("remove", help="Удалить из индекса, сохранив файл")
     remove.add_argument("path", help="Путь к документу")
@@ -140,7 +150,7 @@ def main() -> int:
                              help="Перекрытие от 0 до размера чанка минус один")
     chunk.add_argument("--show", type=int, metavar="N", help="Показать чанк с номером N от 1")
     args = parser.parse_args()
-    if args.command in {"index", "search", "ask", "stats", "remove"}:
+    if args.command in {"index", "search", "ask", "stats", "remove", "list"}:
         return run_index_command(args)
     if args.command in {"embed", "compare", "embed-doc"}:
         return run_embeddings(args)

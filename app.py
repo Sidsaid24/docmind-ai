@@ -46,14 +46,15 @@ def show_error(error: Exception) -> None:
         st.error("Проверьте доступ к data/, свободное место и закройте другие процессы DocMind.")
 
 
-def sidebar(store: ChromaStore, model: Embedder, lock: RLock) -> int:
-    st.markdown("### :material/auto_stories: DocMind AI")
-    st.caption(f"Локальная библиотека  ·  v{__version__}")
-    stats = st.empty()
-    file = st.file_uploader("Добавить документ", type=["pdf", "docx", "txt"],
-                            max_upload_size=20, help="Один файл до 20 МиБ")
-    if st.button("Индексировать", icon=":material/add:", type="primary", width="stretch",
-                 disabled=file is None, key="index"):
+def upload_documents(store: ChromaStore, model: Embedder, lock: RLock) -> None:
+    files = st.file_uploader("Добавить документы", type=["pdf", "docx", "txt"],
+                             accept_multiple_files=True, max_upload_size=20,
+                             help="До 20 МиБ на файл. Файлы обрабатываются по очереди.")
+    if not st.button("Индексировать", icon=":material/add:", type="primary", width="stretch",
+                     disabled=not files, key="index"):
+        return
+    for pos, file in enumerate(files, 1):
+        st.text(f"{pos}/{len(files)} · {file.name}")
         try:
             if file.size > MAX_BYTES:
                 raise DocumentError("Максимальный размер файла — 20 МиБ.")
@@ -63,11 +64,50 @@ def sidebar(store: ChromaStore, model: Embedder, lock: RLock) -> int:
         except (DocumentError, EmbeddingError, ValueError, ChromaError, OSError, RuntimeError) as exc:
             show_error(exc)
 
-    with stats.container(), lock:
-        docs, chunks = st.columns(2)
-        docs.metric("Документы", len(store.active))
-        chunks.metric("Фрагменты", store.count())
+
+def library(store: ChromaStore, counts: dict[str, int]) -> None:
+    if notice := st.session_state.pop("removed", None):
+        st.success(notice)
+    if not counts:
+        return
+    with st.expander("Документы в индексе", icon=":material/folder_open:"):
+        with st.container(height="content" if len(counts) <= 3 else 260):
+            for key, count in counts.items():
+                st.text(key)
+                st.caption(f"{Path(key).suffix[1:].upper()} · Фрагментов — {count}")
+        target = st.selectbox("Убрать из индекса", list(counts), index=None,
+                              placeholder="Выберите документ", key="target")
+        if target:
+            st.warning("Удалить выбранный документ из индекса? Файл останется на диске.")
+            st.text(target)
+            if st.button("Подтвердить удаление", key=f"remove_{store.active[target]}",
+                         icon=":material/delete:", width="stretch"):
+                store.remove(target)
+                st.session_state.removed = "Документ удалён из индекса. Файл сохранён."
+                st.rerun()
+
+
+def sidebar(store: ChromaStore, model: Embedder, lock: RLock) -> tuple[int, list[str], bool]:
+    st.markdown("### :material/auto_stories: DocMind AI")
+    st.caption(f"Локальная библиотека  ·  v{__version__}")
+    stats = st.empty()
+    upload_documents(store, model, lock)
+    with lock:
+        counts = store.document_counts()
+        with stats.container():
+            docs, chunks = st.columns(2)
+            docs.metric("Документы", len(counts))
+            chunks.metric("Фрагменты", sum(counts.values()))
+        library(store, counts)
     st.divider()
+    selected = st.session_state.get("scope", [])
+    if any(key not in counts for key in selected):
+        st.session_state.scope = [key for key in selected if key in counts]
+        st.info("Выбор обновлён. Без выбранных файлов поиск идёт по всей библиотеке.")
+    sources = st.multiselect("Искать в документах", list(counts), key="scope",
+                             placeholder="Вся библиотека", disabled=not counts)
+    mode = st.radio("Режим", ["Ответ", "Поиск"], horizontal=True,
+                    help="Поиск показывает фрагменты без обращения к Ollama.")
     top_k = st.slider("Фрагментов для поиска · Top-K", 1, 20, 5,
                       help="Сколько ближайших фрагментов отобрать до ограничения контекста.")
     status, refresh = st.columns([4, 1], vertical_alignment="center")
@@ -80,7 +120,7 @@ def sidebar(store: ChromaStore, model: Embedder, lock: RLock) -> int:
     else:
         status.badge("Ollama готова", color="green", icon=":material/check_circle:")
     st.caption(ollama.DEFAULT_MODEL)
-    return top_k
+    return top_k, sources, mode == "Поиск"
 
 
 def main() -> None:
@@ -88,7 +128,7 @@ def main() -> None:
     try:
         store, model, lock = resources(Path("data").resolve())
         with st.sidebar:
-            top_k = sidebar(store, model, lock)
+            top_k, selected, search_only = sidebar(store, model, lock)
     except (OSError, RuntimeError, ChromaError, ValueError) as exc:
         show_error(exc)
         return
@@ -131,7 +171,14 @@ def main() -> None:
     display(history[-1])
     try:
         with st.spinner("Ищу фрагменты…"), lock:
-            hits = search_documents(question, store, model, top_k)
+            hits = search_documents(question, store, model, top_k, sources=selected)
+        if search_only:
+            results = [
+                f"{hit.path} · {source_label(hit.block)} · Чанк {hit.number}\n{hit.block.text}"
+                for hit in hits
+            ]
+            history.append(("assistant", "\n\n".join(results) or "Фрагменты не найдены.", ()))
+            st.rerun()
         with st.spinner("Составляю ответ и проверяю источники…"):
             answer = answer_question(question, hits)
         if answer:

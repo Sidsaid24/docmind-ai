@@ -1,6 +1,7 @@
 """Локальная коллекция ChromaDB с активной версией каждого источника."""
 
 import json
+from collections import Counter
 from collections.abc import Iterable
 from itertools import batched
 from pathlib import Path
@@ -98,16 +99,26 @@ class ChromaStore:
         self._publish({k: v for k, v in self.active.items() if k != key})
         self.collection.delete(where={"source": key})
 
-    def count(self) -> int:
+    def document_counts(self) -> dict[str, int]:
+        """Читаем только ID вида версия:номер, включая индексы v0.4–v0.6."""
         if not self.active:
-            return 0
-        return len(self.collection.get(
+            return {}
+        ids = self.collection.get(
             where={"version": {"$in": list(self.active.values())}}, include=[]
-        )["ids"])
+        )["ids"]
+        counts = Counter(item.rsplit(":", 1)[0] for item in ids)
+        return {key: counts[self.active[key]] for key in sorted(self.active, key=str.casefold)}
 
-    def query(self, vector: Vector, limit: int) -> QueryResult:
+    def count(self) -> int:
+        return sum(self.document_counts().values())
+
+    def query(self, vector: Vector, limit: int, sources: list[str] | None = None) -> QueryResult:
+        keys = sources or self.active
+        if any(key not in self.active for key in keys):
+            raise ValueError("Документа нет в индексе. Проверьте выбранные файлы.")
+        versions = [self.active[key] for key in keys]
         return self.collection.query(
             query_embeddings=[list(vector)], n_results=min(limit, self.collection.count()),
-            where={"version": {"$in": list(self.active.values())}},
+            where={"version": {"$in": versions}},
             include=["documents", "metadatas", "distances"],
         )
