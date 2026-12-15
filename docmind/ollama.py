@@ -10,8 +10,8 @@ class OllamaError(Exception):
     """Ошибка локальной генерации, безопасная для показа пользователю."""
 
 
-def _post(endpoint: str, payload: dict[str, object]) -> dict[str, object]:
-    connection = HTTPConnection("127.0.0.1", 11434, timeout=90)
+def _post(endpoint: str, payload: dict[str, object], timeout: int = 90) -> dict[str, object]:
+    connection = HTTPConnection("127.0.0.1", 11434, timeout=timeout)
     try:
         connection.request("POST", "/api/" + endpoint, json.dumps(payload).encode(),
                            {"Content-Type": "application/json"})
@@ -22,7 +22,7 @@ def _post(endpoint: str, payload: dict[str, object]) -> dict[str, object]:
             raise OllamaError(f"Ollama вернула HTTP {response.status}. Проверьте модель и память.")
         result = json.loads(response.read())
     except TimeoutError as exc:
-        raise OllamaError("Ollama не ответила за 90 с. Сократите запрос или повторите позже.") from exc
+        raise OllamaError(f"Ollama не ответила за {timeout} с. Сократите запрос или повторите позже.") from exc
     except (OSError, HTTPException) as exc:
         raise OllamaError("Ollama недоступна. Запустите Ollama на порту 11434.") from exc
     except (json.JSONDecodeError, UnicodeDecodeError) as exc:
@@ -34,15 +34,21 @@ def _post(endpoint: str, payload: dict[str, object]) -> dict[str, object]:
     return result
 
 
-def generate(system: str, prompt: str, schema: dict[str, object],
-             model: str = DEFAULT_MODEL) -> str:
+def check_model(model: str = DEFAULT_MODEL, timeout: int = 3) -> None:
+    """Проверить наличие модели без запуска генерации."""
     model = model.strip()
     if not model or "cloud" in model.lower() or "://" in model:
         raise OllamaError("Укажите локальную модель из ollama list.")
     # Проверяем тип модели до передачи вопроса и фрагментов.
-    info = _post("show", {"model": model})
+    info = _post("show", {"model": model}, timeout)
     if info.get("remote_model") or info.get("remote_host") or not info.get("model_info"):
         raise OllamaError("Не удалось подтвердить локальную модель. Проверьте ollama list.")
+
+
+def generate(system: str, prompt: str, schema: dict[str, object],
+             model: str = DEFAULT_MODEL) -> str:
+    model = model.strip()
+    check_model(model, timeout=90)
     result = _post("chat", {
         "model": model, "stream": False, "format": schema,
         "messages": [{"role": "system", "content": system},
