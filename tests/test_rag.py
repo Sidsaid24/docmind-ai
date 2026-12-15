@@ -70,3 +70,26 @@ def test_ask_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
             generate.side_effect = ollama.OllamaError("Ollama недоступна")
             assert main() == 1
             assert "недоступна" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("answer,quote", [
+    ("19 дней", "17 дней"), ("7 дней", "7 дней"), ("Москва", "Париж"),
+    ("Стоимость обучения", "Стоимость обучения"),
+])
+def test_unconfirmed(answer: str, quote: str) -> None:
+    raw = json.dumps({"answer": answer, "quotes": [quote]})
+    with patch.object(ollama, "generate", return_value=raw):
+        assert rag.answer_question("Стоимость обучения?", [hit("17 дней. Париж. Стоимость обучения")]) is None
+
+
+def test_discard_unrelated() -> None:
+    raw = json.dumps({"answer": "Париж", "quotes": ["Париж", "Берлин", "Париж"]})
+    with patch.object(ollama, "generate", return_value=raw):
+        result = rag.answer_question("Где?", [hit("Париж"), hit("Берлин", 2)])
+        assert result and result.sources == (hit("Париж"),)
+
+
+def test_refusal_with_quote() -> None:
+    raw = json.dumps({"answer": "Срок не указан", "quotes": ["Срок аренды"]})
+    with patch.object(ollama, "generate", return_value=raw):
+        assert rag.answer_question("Как долго?", [hit("Срок аренды")]) is None

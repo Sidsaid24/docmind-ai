@@ -63,6 +63,9 @@ def test_chat(app: AppTest) -> None:
     assert not app.exception
     assert [m.name for m in app.chat_message] == ["user", "assistant"]
     assert search.search_documents.call_args.args[-1] == 3
+    assert search.search_documents.call_args.kwargs["hybrid"]
+    assert search.search_documents.call_args.kwargs["expand"]
+    assert any(e.label.startswith("Источник 1") and e.text[-1].value == "Ответ" for e in app.expander)
     assert any("demo.txt · Строка 4 · Чанк 2" in t.value for t in app.text)
     app.run()
     assert len(app.chat_message) == 2
@@ -85,7 +88,7 @@ def test_unavailable(app: AppTest) -> None:
     app.button(key="refresh").click().run()
     app.chat_input[0].set_value("Когда?").run()
     assert any("недостаточно" in t.value for t in app.text)
-    assert not any(e.label.startswith("Источники") for e in app.expander)
+    assert not any(e.label.startswith("Источник ") for e in app.expander)
 
 
 def test_local_web(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -155,9 +158,12 @@ def test_search_without_ollama(app: AppTest) -> None:
     search.search_documents.return_value = [hit]
     app.run()
     app.radio[0].set_value("Поиск").run()
+    app.radio[1].set_value("Семантический").run()
     app.multiselect[0].set_value(["a.pdf"]).run()
     app.chat_input[0].set_value("Запрос").run()
     assert not app.exception
     assert search.search_documents.call_args.kwargs["sources"] == ["a.pdf"]
+    assert not search.search_documents.call_args.kwargs["hybrid"]
+    assert not search.search_documents.call_args.kwargs["expand"]
     rag.answer_question.assert_not_called()
     assert any("Страница 7" in t.value and "Тест" in t.value for t in app.text)

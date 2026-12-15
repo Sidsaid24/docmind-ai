@@ -18,7 +18,7 @@ from docmind.uploads import index_upload
 st.set_page_config(page_title="DocMind AI · Чат", page_icon=":material/auto_stories:",
                    initial_sidebar_state="expanded")
 
-Message = tuple[str, str, tuple[str, ...]]
+Message = tuple[str, str, tuple[tuple[str, str], ...]]
 
 
 @st.cache_resource(show_spinner=False)
@@ -34,9 +34,10 @@ def display(message: Message) -> None:
         # Не интерпретируем данные документов и ответы как Markdown с внешними ссылками.
         st.text(text)
         if sources:
-            with st.expander(f"Источники · {len(sources)}", expanded=True):
-                for source in sources:
-                    st.text(source)
+            for number, (label, excerpt) in enumerate(sources, 1):
+                with st.expander(f"Источник {number} · Показать фрагмент"):
+                    st.text(label)
+                    st.text(excerpt)
 
 
 def show_error(error: Exception) -> None:
@@ -87,7 +88,7 @@ def library(store: ChromaStore, counts: dict[str, int]) -> None:
                 st.rerun()
 
 
-def sidebar(store: ChromaStore, model: Embedder, lock: RLock) -> tuple[int, list[str], bool]:
+def sidebar(store: ChromaStore, model: Embedder, lock: RLock) -> tuple[int, list[str], bool, bool]:
     st.markdown("### :material/auto_stories: DocMind AI")
     st.caption(f"Локальная библиотека  ·  v{__version__}")
     stats = st.empty()
@@ -108,6 +109,8 @@ def sidebar(store: ChromaStore, model: Embedder, lock: RLock) -> tuple[int, list
                              placeholder="Вся библиотека", disabled=not counts)
     mode = st.radio("Режим", ["Ответ", "Поиск"], horizontal=True,
                     help="Поиск показывает фрагменты без обращения к Ollama.")
+    method = st.radio("Метод поиска", ["Гибридный", "Семантический"], horizontal=True,
+                      help="Гибридный поиск учитывает и смысл, и совпадения слов, чисел и терминов.")
     top_k = st.slider("Фрагментов для поиска · Top-K", 1, 20, 5,
                       help="Сколько ближайших фрагментов отобрать до ограничения контекста.")
     status, refresh = st.columns([4, 1], vertical_alignment="center")
@@ -120,7 +123,7 @@ def sidebar(store: ChromaStore, model: Embedder, lock: RLock) -> tuple[int, list
     else:
         status.badge("Ollama готова", color="green", icon=":material/check_circle:")
     st.caption(ollama.DEFAULT_MODEL)
-    return top_k, sources, mode == "Поиск"
+    return top_k, sources, mode == "Поиск", method == "Гибридный"
 
 
 def main() -> None:
@@ -128,7 +131,7 @@ def main() -> None:
     try:
         store, model, lock = resources(Path("data").resolve())
         with st.sidebar:
-            top_k, selected, search_only = sidebar(store, model, lock)
+            top_k, selected, search_only, hybrid = sidebar(store, model, lock)
     except (OSError, RuntimeError, ChromaError, ValueError) as exc:
         show_error(exc)
         return
@@ -171,7 +174,8 @@ def main() -> None:
     display(history[-1])
     try:
         with st.spinner("Ищу фрагменты…"), lock:
-            hits = search_documents(question, store, model, top_k, sources=selected)
+            hits = search_documents(question, store, model, top_k, sources=selected,
+                                    hybrid=hybrid, expand=not search_only)
         if search_only:
             results = [
                 f"{hit.path} · {source_label(hit.block)} · Чанк {hit.number}\n{hit.block.text}"
@@ -182,11 +186,12 @@ def main() -> None:
         with st.spinner("Составляю ответ и проверяю источники…"):
             answer = answer_question(question, hits)
         if answer:
-            sources = tuple(f"{hit.path} · {source_label(hit.block)} · Чанк {hit.number}"
+            sources = tuple((f"{hit.path} · {source_label(hit.block)} · Чанк {hit.number} "
+                             f"· Срез [{hit.start}:{hit.end}]", hit.block.text)
                             for hit in answer.sources)
             history.append(("assistant", answer.text, sources))
         else:
-            history.append(("assistant", "В документах недостаточно данных. Уточните вопрос.", ()))
+            history.append(("assistant", "В выбранных документах недостаточно подтверждённых данных. Уточните вопрос или проверьте фрагменты в режиме «Поиск».", ()))
     except (EmbeddingError, ollama.OllamaError, ChromaError, OSError, RuntimeError, ValueError) as exc:
         history.pop()
         show_error(exc)

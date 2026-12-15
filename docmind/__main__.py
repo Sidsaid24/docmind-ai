@@ -85,7 +85,8 @@ def run_index_command(args: argparse.Namespace) -> int:
                 print(f"Документов: {len(store.active)} | Чанков: {store.count()}")
             else:
                 keys = [source_key(path, store.root) for path in args.document]
-                hits = search_documents(args.query, store, Embedder(), args.top_k, sources=keys)
+                hits = search_documents(args.query, store, Embedder(), args.top_k, sources=keys,
+                                        hybrid=args.mode == "hybrid", expand=args.command == "ask")
                 if not hits:
                     print("Индекс пуст. Добавьте документ командой index.")
                     return 0
@@ -100,9 +101,10 @@ def run_index_command(args: argparse.Namespace) -> int:
                         for rank, hit in enumerate(answer.sources, 1):
                             print(f"[{rank}] {hit.path} | {source_label(hit.block)} | Чанк {hit.number}")
                     return 0
+                metric = "RRF" if args.mode == "hybrid" else "Сходство"
                 for rank, hit in enumerate(hits, 1):
                     print(f"{rank}. {hit.path} | {source_label(hit.block)} | Чанк {hit.number} "
-                          f"| Сходство: {hit.score:.5f}\n{hit.block.text}\n")
+                          f"| {metric}: {hit.score:.5f}\n{hit.block.text}\n")
     except (DocumentError, EmbeddingError, ollama.OllamaError, ValueError) as exc:
         print(f"Ошибка: {exc}", file=sys.stderr)
         return 1
@@ -135,6 +137,9 @@ def main() -> int:
     ask = commands.add_parser("ask", help="Ответить по документам через локальную Ollama")
     ask.add_argument("--model", default=ollama.DEFAULT_MODEL, help="Локальная модель Ollama")
     for command in (search, ask):
+        command.add_argument("--mode", choices=["semantic", "hybrid"],
+                             default="hybrid" if command is ask else "semantic",
+                             help="Поиск через E5 или E5 вместе с BM25")
         command.add_argument("query", help="Поисковый запрос")
         command.add_argument("--top-k", type=int, default=5, help="Число результатов от 1 до 20")
         command.add_argument("--document", action="append", default=[], metavar="PATH",

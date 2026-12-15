@@ -2,13 +2,13 @@
 
 import json
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from itertools import batched
 from pathlib import Path
 
 import chromadb
 from chromadb.config import Settings
-from chromadb.api.types import Metadata, QueryResult
+from chromadb.api.types import GetResult, Metadata, QueryResult
 
 from .embeddings import DIMENSION, EmbeddedChunk, Vector
 
@@ -100,23 +100,48 @@ class ChromaStore:
         self.collection.delete(where={"source": key})
 
     def document_counts(self) -> dict[str, int]:
-        """Читаем только ID вида версия:номер, включая индексы v0.4–v0.6."""
-        if not self.active:
-            return {}
-        ids = self.collection.get(
-            where={"version": {"$in": list(self.active.values())}}, include=[]
-        )["ids"]
-        counts = Counter(item.rsplit(":", 1)[0] for item in ids)
+        """Считаем только ID вида версия:номер, без текста и векторов."""
+        counts: Counter[str] = Counter()
+        for page in self._pages(None, documents=False):
+            counts.update(item.rsplit(":", 1)[0] for item in page["ids"])
         return {key: counts[self.active[key]] for key in sorted(self.active, key=str.casefold)}
 
     def count(self) -> int:
         return sum(self.document_counts().values())
 
-    def query(self, vector: Vector, limit: int, sources: list[str] | None = None) -> QueryResult:
+    def _versions(self, sources: list[str] | None) -> list[str]:
         keys = sources or self.active
         if any(key not in self.active for key in keys):
             raise ValueError("Документа нет в индексе. Проверьте выбранные файлы.")
-        versions = [self.active[key] for key in keys]
+        return [self.active[key] for key in keys]
+
+    def _pages(self, sources: list[str] | None, documents: bool) -> Iterator[GetResult]:
+        versions = self._versions(sources)
+        offset = 0
+        size = 128 if documents else 2048
+        while versions:
+            page = self.collection.get(
+                where={"version": {"$in": versions}}, limit=size, offset=offset,
+                include=["documents"] if documents else [],
+            )
+            yield page
+            if len(page["ids"]) < size:
+                break
+            offset += size
+
+    def scan(self, sources: list[str] | None) -> Iterator[tuple[str, str]]:
+        for page in self._pages(sources, documents=True):
+            yield from zip(page["ids"], page["documents"], strict=True)
+
+    def fetch(self, ids: list[str], sources: list[str] | None) -> Iterator[tuple[str, str, Metadata]]:
+        if not ids:
+            return
+        rows = self.collection.get(ids=ids, where={"version": {"$in": self._versions(sources)}},
+                                   include=["documents", "metadatas"])
+        yield from zip(rows["ids"], rows["documents"], rows["metadatas"], strict=True)
+
+    def query(self, vector: Vector, limit: int, sources: list[str] | None = None) -> QueryResult:
+        versions = self._versions(sources)
         return self.collection.query(
             query_embeddings=[list(vector)], n_results=min(limit, self.collection.count()),
             where={"version": {"$in": versions}},
