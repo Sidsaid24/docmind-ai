@@ -6,7 +6,7 @@ from contextlib import closing
 from pathlib import Path
 from time import perf_counter
 
-from . import __version__
+from . import __version__, ollama
 from .chunking import DEFAULT_OVERLAP, DEFAULT_SIZE, chunk_document
 from .models import TextBlock
 
@@ -59,6 +59,7 @@ def run_index_command(args: argparse.Namespace) -> int:
     try:
         from chromadb.errors import ChromaError
         from .indexing import index_document, source_key
+        from .rag import answer_question
         from .search import search_documents
         from .storage import ChromaStore
     except ImportError as exc:
@@ -80,10 +81,22 @@ def run_index_command(args: argparse.Namespace) -> int:
                 hits = search_documents(args.query, store, Embedder(), args.top_k)
                 if not hits:
                     print("Индекс пуст. Добавьте документ командой index.")
+                    return 0
+                if args.command == "ask":
+                    answer = answer_question(args.query, hits, args.model)
+                    if answer is None:
+                        print("В найденных фрагментах недостаточно подтверждённых данных."
+                              if any("а" <= c <= "я" for c in args.query.lower())
+                              else "Insufficient evidence in the retrieved documents.")
+                    else:
+                        print(answer.text)
+                        for rank, hit in enumerate(answer.sources, 1):
+                            print(f"[{rank}] {hit.path} | {source_label(hit.block)} | Чанк {hit.number}")
+                    return 0
                 for rank, hit in enumerate(hits, 1):
                     print(f"{rank}. {hit.path} | {source_label(hit.block)} | Чанк {hit.number} "
                           f"| Сходство: {hit.score:.5f}\n{hit.block.text}\n")
-    except (DocumentError, EmbeddingError, ValueError) as exc:
+    except (DocumentError, EmbeddingError, ollama.OllamaError, ValueError) as exc:
         print(f"Ошибка: {exc}", file=sys.stderr)
         return 1
     except (ChromaError, OSError, RuntimeError) as exc:
@@ -112,8 +125,11 @@ def main() -> int:
     doc = commands.add_parser("embed-doc", help="Вычислить векторы чанков документа")
     index = commands.add_parser("index", help="Добавить или обновить документ в data/")
     search = commands.add_parser("search", help="Найти фрагменты по смыслу")
-    search.add_argument("query", help="Поисковый запрос")
-    search.add_argument("--top-k", type=int, default=5, help="Число результатов от 1 до 20")
+    ask = commands.add_parser("ask", help="Ответить по документам через локальную Ollama")
+    ask.add_argument("--model", default=ollama.DEFAULT_MODEL, help="Локальная модель Ollama")
+    for command in (search, ask):
+        command.add_argument("query", help="Поисковый запрос")
+        command.add_argument("--top-k", type=int, default=5, help="Число результатов от 1 до 20")
     commands.add_parser("stats", help="Показать размер индекса")
     remove = commands.add_parser("remove", help="Удалить из индекса, сохранив файл")
     remove.add_argument("path", help="Путь к документу")
@@ -124,7 +140,7 @@ def main() -> int:
                              help="Перекрытие от 0 до размера чанка минус один")
     chunk.add_argument("--show", type=int, metavar="N", help="Показать чанк с номером N от 1")
     args = parser.parse_args()
-    if args.command in {"index", "search", "stats", "remove"}:
+    if args.command in {"index", "search", "ask", "stats", "remove"}:
         return run_index_command(args)
     if args.command in {"embed", "compare", "embed-doc"}:
         return run_embeddings(args)

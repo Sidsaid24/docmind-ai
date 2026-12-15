@@ -1,6 +1,6 @@
 [project]
 name = "docmind-ai"
-version = "0.4"
+version = "0.5"
 description = "Ассистент для поиска и ответов на вопросы по документам"
 readme = "README.md"
 requires-python = ">=3.12"
