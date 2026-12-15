@@ -2,6 +2,8 @@
 
 import argparse
 import sys
+from contextlib import closing
+from pathlib import Path
 from time import perf_counter
 
 from . import __version__
@@ -50,6 +52,47 @@ def run_embeddings(args: argparse.Namespace) -> int:
     return 0
 
 
+def run_index_command(args: argparse.Namespace) -> int:
+    from .documents import DocumentError
+    from .embeddings import Embedder, EmbeddingError
+
+    try:
+        from chromadb.errors import ChromaError
+        from .indexing import index_document, source_key
+        from .search import search_documents
+        from .storage import ChromaStore
+    except ImportError as exc:
+        print(f"Не удалось импортировать {exc.name}. Установите .[search,embeddings].",
+              file=sys.stderr)
+        return 1
+
+    try:
+        with closing(ChromaStore(Path("data"))) as store:
+            if args.command == "index":
+                count = index_document(args.path, store, Embedder(), args.chunk_size, args.chunk_overlap)
+                print(f"Записано чанков: {count}" if count else "Документ уже проиндексирован.")
+            elif args.command == "remove":
+                store.remove(source_key(args.path, store.root))
+                print("Документ удалён из индекса. Исходный файл сохранён.")
+            elif args.command == "stats":
+                print(f"Документов: {len(store.active)} | Чанков: {store.count()}")
+            else:
+                hits = search_documents(args.query, store, Embedder(), args.top_k)
+                if not hits:
+                    print("Индекс пуст. Добавьте документ командой index.")
+                for rank, hit in enumerate(hits, 1):
+                    print(f"{rank}. {hit.path} | {source_label(hit.block)} | Чанк {hit.number} "
+                          f"| Сходство: {hit.score:.5f}\n{hit.block.text}\n")
+    except (DocumentError, EmbeddingError, ValueError) as exc:
+        print(f"Ошибка: {exc}", file=sys.stderr)
+        return 1
+    except (ChromaError, OSError, RuntimeError) as exc:
+        print(f"Ошибка индекса ({type(exc).__name__}). Проверьте права на data/chroma/, "
+              "свободное место и закройте другие процессы DocMind.", file=sys.stderr)
+        return 1
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="python -m docmind")
     commands = parser.add_subparsers(dest="command")
@@ -67,13 +110,22 @@ def main() -> int:
     compare.add_argument("query", help="Поисковый запрос")
     compare.add_argument("passage", help="Текст для сравнения")
     doc = commands.add_parser("embed-doc", help="Вычислить векторы чанков документа")
-    for command in (chunk, doc):
+    index = commands.add_parser("index", help="Добавить или обновить документ в data/")
+    search = commands.add_parser("search", help="Найти фрагменты по смыслу")
+    search.add_argument("query", help="Поисковый запрос")
+    search.add_argument("--top-k", type=int, default=5, help="Число результатов от 1 до 20")
+    commands.add_parser("stats", help="Показать размер индекса")
+    remove = commands.add_parser("remove", help="Удалить из индекса, сохранив файл")
+    remove.add_argument("path", help="Путь к документу")
+    for command in (chunk, doc, index):
         command.add_argument("path", help="Путь к PDF, DOCX или TXT")
         command.add_argument("--chunk-size", type=int, default=DEFAULT_SIZE, help="Максимум символов")
         command.add_argument("--chunk-overlap", type=int, default=DEFAULT_OVERLAP,
                              help="Перекрытие от 0 до размера чанка минус один")
     chunk.add_argument("--show", type=int, metavar="N", help="Показать чанк с номером N от 1")
     args = parser.parse_args()
+    if args.command in {"index", "search", "stats", "remove"}:
+        return run_index_command(args)
     if args.command in {"embed", "compare", "embed-doc"}:
         return run_embeddings(args)
     if args.command is None:

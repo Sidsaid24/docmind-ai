@@ -1,6 +1,6 @@
 [project]
 name = "docmind-ai"
-version = "0.3"
+version = "0.4"
 description = "Ассистент для поиска и ответов на вопросы по документам"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -8,6 +8,7 @@ dependencies = ["pypdf>=6,<7", "python-docx>=1.2,<2"]
 
 [project.optional-dependencies]
 test = ["pytest>=8,<10"]
+search = ["chromadb==1.5.9"]
 embeddings = ["sentence-transformers>=5.1,<6", "transformers>=4.48,<5", "torch>=2.6,<3"]
 
 [tool.setuptools]
