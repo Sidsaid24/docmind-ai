@@ -30,6 +30,4 @@ def index_document(
         raise ValueError("Нет фрагментов для индексации.")
     signature = f"{key}:{first.document_id}:{chunk_size}:{chunk_overlap}"
     version = sha256(signature.encode()).hexdigest()
-    if store.active.get(key) == version:
-        return 0
     return store.replace(key, version, model.embed_chunks(chain([first], chunks)))

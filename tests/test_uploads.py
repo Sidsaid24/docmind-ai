@@ -26,7 +26,7 @@ def test_name(suffix: str) -> None:
 
 
 def test_reupload(tmp_path: Path) -> None:
-    store = Mock(root=tmp_path)
+    store = Mock(root=tmp_path, active={})
     model = Mock()
     path = tmp_path / "uploads" / "test.txt"
     with patch("docmind.uploads.index_document", side_effect=[1, 0]) as index:
@@ -38,7 +38,7 @@ def test_reupload(tmp_path: Path) -> None:
 
 
 def test_limit_and_cleanup(tmp_path: Path) -> None:
-    store = Mock(root=tmp_path)
+    store = Mock(root=tmp_path, active={})
     with patch("docmind.uploads.index_document", side_effect=DocumentError("Повреждён")) as index:
         for content in (b"", bytes(MAX_BYTES + 1)):
             with pytest.raises(DocumentError, match="20 МиБ"):
@@ -57,5 +57,5 @@ def test_link(tmp_path: Path) -> None:
     except OSError:
         pytest.skip("ОС не разрешает создание символических ссылок")
     with pytest.raises(DocumentError, match="ссылок"):
-        index_upload("file.txt", b"abc", Mock(root=tmp_path), Mock())
+        index_upload("file.txt", b"abc", Mock(root=tmp_path, active={}), Mock())
     assert not list(other.iterdir())

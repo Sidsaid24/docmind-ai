@@ -5,7 +5,8 @@ from dataclasses import dataclass, replace
 from .embeddings import Embedder
 from .models import TextBlock
 from .storage import ChromaStore, Metadata
-from .lexical import bm25, fuse
+from .identifiers import identifiers, subject_terms, support
+from .lexical import fuse
 
 
 @dataclass(frozen=True)
@@ -50,6 +51,18 @@ def with_neighbors(hits: list[SearchResult], store: ChromaStore,
     return [found[key] for key in ordered if key in found]
 
 
+def _rerank(query: str, codes: set[str], hits: list[SearchResult]) -> list[SearchResult]:
+    """По одному лучшему подтверждению на код. При равенстве сохраняем исходный ранг."""
+    terms = subject_terms(query, codes)
+    best: dict[str, tuple[int, int]] = {}
+    for index, hit in enumerate(hits):
+        for code, strength in support(hit.block.text, codes, terms).items():
+            if code not in best or strength > best[code][0]:
+                best[code] = strength, index
+    leaders = {index for _, index in best.values()}
+    return [hits[i] for i in sorted(leaders)] + [h for i, h in enumerate(hits) if i not in leaders]
+
+
 def search_documents(
     query: str, store: ChromaStore, model: Embedder, top_k: int = 5,
     *, sources: list[str] | None = None, hybrid: bool = False, expand: bool = False,
@@ -58,9 +71,16 @@ def search_documents(
         raise ValueError("Введите непустой запрос.")
     if type(top_k) is not int or not 1 <= top_k <= 20:
         raise ValueError("Укажите --top-k от 1 до 20.")
+    with store.read_snapshot():
+        return _search(query, store, model, top_k, sources, hybrid, expand)
+
+
+def _search(query: str, store: ChromaStore, model: Embedder, top_k: int,
+            sources: list[str] | None, hybrid: bool, expand: bool) -> list[SearchResult]:
     if not store.active:
         return []
-    limit = max(20, top_k * 2) if hybrid else top_k
+    codes = identifiers(query) if "-" in query else set()
+    limit = max(20, top_k * 2) if hybrid or codes else top_k
     data = store.query(model.embed_query(query), limit, sources)
     found = {}
     for key, text, meta, distance in zip(
@@ -70,12 +90,14 @@ def search_documents(
         found[key] = _result(text, meta, max(-1., min(1., 1 - distance)))
     semantic = sorted(found, key=lambda key: (-found[key].score, key))
     if hybrid:
-        lexical = bm25(query, lambda: store.scan(sources), limit)
-        ranked = fuse(semantic, lexical, top_k)
+        lexical = store.lexical_search(query, limit, sources)
+        ranked = fuse(semantic, lexical, len(semantic) + len(lexical) if codes else top_k)
         missing = [key for key, _ in ranked if key not in found]
         for key, text, meta in store.fetch(missing, sources):
             found[key] = _result(text, meta, 0.)
         hits = [replace(found[key], score=score) for key, score in ranked]
     else:
         hits = [found[key] for key in semantic]
+    if codes:
+        hits = _rerank(query, codes, hits)[:top_k]
     return with_neighbors(hits, store, sources) if expand else hits

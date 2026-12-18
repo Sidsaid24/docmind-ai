@@ -1,12 +1,15 @@
 """Безопасное сохранение загрузок в отдельном каталоге внутри data/."""
 
+import os
 from pathlib import Path, PureWindowsPath
 from unicodedata import category, normalize
 
+from chromadb.errors import ChromaError
+
 from .documents import MAX_BYTES, DocumentError
-from .embeddings import Embedder
+from .embeddings import Embedder, EmbeddingError
 from .indexing import index_document
-from .storage import ChromaStore
+from .storage import ChromaStore, PublicationUnknown
 
 
 def upload_name(name: str) -> str:
@@ -38,13 +41,26 @@ def index_upload(name: str, content: bytes, store: ChromaStore, model: Embedder)
             raise DocumentError("Такое имя уже занято. Переименуйте новый файл и повторите загрузку.")
         return index_document(path, store, model)
 
-    completed = False
-    try:
-        with stream:
+    key = path.relative_to(store.root).as_posix()
+    previous = store.active.get(key)
+    with stream:
+        created = os.fstat(stream.fileno())
+        try:
             stream.write(content)
-        count = index_document(path, store, model)
-        completed = True
-        return count
-    finally:
-        if not completed:
-            path.unlink(missing_ok=True)
+            stream.flush()
+        except OSError:
+            stream.close()
+            if path.exists() and os.path.samestat(created, path.lstat()):
+                path.unlink()
+            raise
+    try:
+        return index_document(path, store, model)
+    except PublicationUnknown:
+        # active может быть устаревшим. Повторная загрузка тех же байтов безопасна.
+        raise
+    except (DocumentError, EmbeddingError, ChromaError, ValueError, RuntimeError, OSError):
+        # Удаляем только собственную копию при известном отказе.
+        if (previous is None and store.active.get(key) is None and path.is_file()
+                and os.path.samestat(created, path.lstat()) and path.read_bytes() == content):
+            path.unlink()
+        raise

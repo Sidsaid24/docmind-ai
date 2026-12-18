@@ -167,3 +167,43 @@ def test_search_without_ollama(app: AppTest) -> None:
     assert not search.search_documents.call_args.kwargs["expand"]
     rag.answer_question.assert_not_called()
     assert any("Страница 7" in t.value and "Тест" in t.value for t in app.text)
+
+
+@pytest.mark.parametrize("external", [False, True])
+def test_lost_scope(app: AppTest, external: bool) -> None:
+    db = storage.ChromaStore.return_value
+    db.active.update({"a.pdf": "first", "b.txt": "second"})
+    db.remove.side_effect = db.active.pop
+    app.run()
+    app.multiselect[0].set_value(["a.pdf"]).run()
+    if external:
+        db.active.pop("a.pdf")
+        app.chat_input[0].set_value("Что известно?").run()
+        search.search_documents.assert_not_called()
+    else:
+        app.selectbox(key="target").select("a.pdf").run()
+        app.button(key="remove_first").click().run()
+    assert not app.exception and app.chat_input[0].disabled
+    app.run()
+    assert app.chat_input[0].disabled and app.warning
+    app.button(key="use_all").click().run()
+    app.chat_input[0].set_value("Вопрос").run()
+    assert search.search_documents.call_args.kwargs["sources"] == []
+
+
+def test_scope_after_empty_library(app: AppTest) -> None:
+    db = storage.ChromaStore.return_value
+    db.active["a.txt"] = "a"
+    app.run()
+    app.multiselect[0].set_value(["a.txt"]).run()
+    db.active.clear()
+    app.run()
+    db.active.update({"b.txt": "b", "c.txt": "c"})
+    app.run()
+    assert app.chat_input[0].disabled
+    app.multiselect[0].set_value(["b.txt"]).run()
+    app.chat_input[0].set_value("Вопрос").run()
+    assert search.search_documents.call_args.kwargs["sources"] == ["b.txt"]
+    app.multiselect[0].set_value([]).run()
+    app.chat_input[0].set_value("Вопрос").run()
+    assert search.search_documents.call_args.kwargs["sources"] == []

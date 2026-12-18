@@ -1,317 +1,252 @@
 # DocMind AI
 
-Учебный проект на Python. Цель — создать ассистента, который находит подходящие фрагменты загруженных документов и отвечает на вопросы со ссылками на источники.
+**Local document search and question answering with inspectable sources.**
 
-В **v0.8** DocMind сохраняет фрагменты PDF, DOCX и TXT в локальном индексе ChromaDB и ищет их по смыслу. E5 работает на CPU. Поиск показывает исходный текст с координатами. Интернет нужен для установки пакетов и первоначальной загрузки модели.
+Python 3.12 · ChromaDB · multilingual E5 · BM25 · Ollama · Streamlit
 
-## Запуск на macOS (zsh)
+![DocMind AI answering a question about two stations with sources from separate documents](docs/screenshots/04-multi-document.png)
 
-Работайте из корня проекта с Python 3.12. Для нового окружения выполните подготовку один раз. Если окружение и модель уже готовы, сразу переходите к поиску.
+## Project Overview
+
+DocMind AI lets you search PDF, DOCX and TXT files on your computer. Ask a question, inspect the retrieved passages, then check the answer against the original page, paragraph or line. You can also use search on its own without running a language model.
+
+For example, two equipment manuals may mention nearly identical station IDs. A question about the operating pressure of RX-4003 needs both a semantic match for *operating pressure* and an exact match for *RX-4003*. DocMind combines vector and keyword rankings, checks the evidence and can decline to answer when the evidence is ambiguous.
+
+This educational portfolio project explores a practical engineering trade-off on an 8 GB laptop. On a synthetic collection of 8,670 chunks, a reusable inverted index reduced median warm hybrid search latency from **2,795 ms to 98 ms**. The final answer and source matched in **2 of 3** benchmark questions. See [measurements and caveats](#performance-benchmark).
+
+[Quick start](#quick-start) · [Architecture](#architecture) · [Limitations](#known-limitations) · [Changelog](CHANGELOG.md)
+
+## Key Features
+
+- Extract text and preserve source locations, including DOCX table rows.
+- Index documents locally, skip unchanged versions and remove entries while keeping the files.
+- Search the whole library or restrict a query to selected documents.
+- Compare semantic and hybrid retrieval, including matches for technical identifiers.
+- Ask questions in English or Russian and inspect the cited excerpts. Validation checks quotes, measurements and supported object–value relationships.
+- Use the CLI for individual operations or the Russian-language Streamlit interface for interactive work.
+
+## Technology Stack
+
+| Component | Role |
+|---|---|
+| Python 3.12, pypdf, python-docx | File parsing and location-aware chunking |
+| Sentence Transformers, PyTorch, multilingual-e5-small | 384-dimensional embeddings on CPU |
+| ChromaDB 1.5.9 | Persistent local vectors and cosine search |
+| Python BM25 and Reciprocal Rank Fusion (RRF) | Lexical ranking and fusion with vector results |
+| Ollama, Qwen2.5 3B | Local answer generation over HTTP |
+| Streamlit 1.68.0 | Document management, search and chat |
+| pytest, Streamlit AppTest | Offline regression tests and opt-in model checks |
+
+## Architecture
+
+```mermaid
+flowchart TD
+    Files["PDF / DOCX / TXT"] --> Parse["Extract text and source coordinates"]
+    Parse --> Chunks["Split into overlapping chunks"]
+    Chunks --> E5["E5 passage embeddings"]
+    E5 --> Store[("Local ChromaDB")]
+    Store -->|Active chunk text| Index["Lazy BM25 inverted index"]
+    Q["Question and document scope"] --> Vector["E5 query and cosine search"]
+    Store --> Vector
+    Q --> Lex["BM25 search"]
+    Index --> Lex
+    Vector -->|Semantic| Rank["Identifier-aware ranking"]
+    Vector -->|Hybrid| Fuse["Reciprocal Rank Fusion"]
+    Lex --> Fuse
+    Fuse --> Rank
+    Rank -->|Search| Hits["Ranked excerpts with locations"]
+    Rank -->|Ask| Context["Neighbors and bounded context"]
+    Context --> Model["Local Qwen via Ollama"]
+    Context --> Check["Check quotes, entities and measurements"]
+    Model --> Check
+    Check --> Result["Answer with sources or refusal"]
+```
+
+The first hybrid query builds the lexical index from active document versions. Later queries reuse it in the same process. Publishing a changed version or removing a document invalidates the snapshot. If estimated memory budgets are exceeded, search can fall back to single-pass or reference BM25.
+
+The vector store persists across restarts. A local OS lock protects the database for the client's lifetime. **Stop Streamlit before using CLI commands that open the same library**, including read-only search. Do not remove the lock file to bypass a busy database.
+
+## Project Structure
+
+```text
+app.py                     Streamlit entry point
+docmind/
+  __main__.py              CLI commands
+  documents.py, chunking.py
+  embeddings.py, indexing.py, uploads.py
+  storage.py, storage_lock.py
+  lexical.py, lexical_index.py, lexical_cache.py, lexical_single.py
+  search.py, identifiers.py
+  rag.py, grounding.py, named.py, ollama.py
+tests/                     Synthetic fixtures and regression tests
+tools/                     Model setup, benchmarks and diagnostics
+docs/                      Engineering reports
+data/                      Local documents, index and runs (ignored)
+models/                    Local E5 weights (ignored)
+```
+
+## Installation
+
+Start in the repository root with Python 3.12 and curl available. Use a fresh virtual environment. The editable install keeps the model loader and the repository's `models/` directory together. Internet access is needed for packages and initial model downloads.
+
+**macOS or Linux shell**
 
 ```bash
 python3.12 -m venv .venv
-.venv/bin/python -m pip install ".[test,embeddings,search,web]"
-.venv/bin/python -m pip check
-.venv/bin/python tools/download_e5.py
-mkdir -p data
+source .venv/bin/activate
+python -m pip install -e ".[embeddings,search,web,test]"
+python -m pip check
+python -m docmind
 ```
 
-## Локальный веб-интерфейс
+**Windows PowerShell**
 
-Запускайте приложение из корня проекта, чтобы Streamlit применил настройки `.streamlit/config.toml`. После подготовки окружения установку повторять не нужно. Если вы переходите с v0.5, добавьте Streamlit командой `python -m pip install ".[web]"` в активированной `.venv`.
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -e ".[embeddings,search,web,test]"
+python -m pip check
+python -m docmind
+```
 
-На macOS запустите
+The version command should print `DocMind AI v1.0.0`. Run the remaining commands from the same directory with the environment active. The primary validation platform was macOS on Apple Silicon.
+
+## Local Model Setup
+
+### E5 for indexing and search
 
 ```bash
-.venv/bin/python -m streamlit run app.py
+python tools/download_e5.py
+python -m docmind embed "Operating pressure" --query
 ```
 
-В Windows PowerShell после подготовки модели и окружения запустите
+The downloader retrieves a pinned revision of `intfloat/multilingual-e5-small`, verifies the files and stores them under `models/multilingual-e5-small/`. The application loads local weights on CPU. Indexing and search do not require Ollama.
 
-```powershell
-.\.venv\Scripts\python.exe -m streamlit run app.py
-```
+### Qwen for answers
 
-Откройте [локальное приложение](http://127.0.0.1:8501). Сервер слушает только 127.0.0.1, сбор статистики Streamlit отключён. Для остановки нажмите Ctrl+C в терминале.
-
-1. Выберите один или несколько PDF, DOCX или TXT до 20 МиБ каждый и нажмите «Индексировать». Файлы обрабатываются по очереди. Ошибка одного файла не прерывает обработку остальных. E5 загружается при первом обращении и остаётся в памяти процесса.
-2. Откройте «Документы в индексе». Для каждого файла показаны путь относительно `data/`, формат и число фрагментов. Счётчики обновляются после индексации и удаления. Приложение использует общий с CLI индекс в `data/chroma/`. Перед изменениями из CLI остановите веб-сервер.
-3. Для ответов запустите Ollama с уже установленной `qwen2.5:3b`. Обновите статус кнопкой ↻. Если Ollama недоступна, индексация всё равно работает.
-4. В поле «Искать в документах» выберите один или несколько файлов. Пустое поле означает всю библиотеку. Фильтр применяется до отбора Top-K. Режим «Поиск» показывает фрагменты без генерации ответа и работает при выключенной Ollama.
-5. В режиме «Ответ» выберите Top-K и задайте вопрос. Сверьте ответ с названием файла, страницей, строкой или абзацем в разделе «Источники».
-
-Чтобы исключить документ из поиска, откройте «Документы в индексе», выберите файл в поле «Убрать из индекса» и нажмите «Подтвердить удаление». До подтверждения можно очистить выбор. Оригинал и ранее показанные сообщения сохраняются. Если удалён последний выбранный источник, область поиска снова охватывает всю библиотеку. Для возврата файла проиндексируйте его ещё раз. Обновлять индекс v0.6 не требуется.
-
-Загрузки сохраняются в `data/uploads/`. Повторная загрузка того же файла не создаёт дубликатов. Если имя занято другим содержимым, переименуйте новый файл. Файлы и индекс доступны всем вкладкам локального приложения. История видна только в текущем сеансе. Каждый вопрос обрабатывается отдельно. «Очистить чат» удаляет сообщения из сеанса и сохраняет документы и индекс.
-
-Проверка интерфейса с имитацией тяжёлых операций на macOS — `.venv/bin/python -m pytest -q tests/test_app.py tests/test_uploads.py`. Для сквозного теста с E5 и Ollama задайте `DOCMIND_TEST_RAG=1`. Тесты используют временный каталог с вымышленными файлами.
-
-## Индексация и поиск
-
-Положите документ в `data/`. В примерах замените имя файла и вопрос своими.
+Install [Ollama](https://ollama.com/download) for your operating system. Start the desktop app, or run `ollama serve` in a separate terminal if the service is not already running. Then run:
 
 ```bash
-.venv/bin/python -m docmind index "data/Учебник.pdf"
-.venv/bin/python -m docmind stats
-.venv/bin/python -m docmind list
-.venv/bin/python -m docmind search "Когда начинаются занятия?" --top-k 3
-.venv/bin/python -m pytest -q
+ollama pull qwen2.5:3b
+ollama list
 ```
 
-Для Windows после подготовки E5 из раздела ниже используйте PowerShell.
+DocMind checks the model through the local API at `127.0.0.1:11434` before sending document excerpts. No cloud API key is required. After setup, document processing, retrieval and generation run locally.
 
-```powershell
-.\.venv\Scripts\python.exe -m docmind index "data/Учебник.pdf"
-.\.venv\Scripts\python.exe -m docmind stats
-.\.venv\Scripts\python.exe -m docmind search "Когда начинаются занятия?" --top-k 3
-```
+## Quick Start
 
-Команда `list` показывает пути относительно `data/`. В `search` и `ask` добавьте `--document` с путём от корня проекта для каждого нужного файла. Без этого аргумента поиск идёт по всей библиотеке. Примеры для активированной виртуальной среды на обеих системах
+In a fresh checkout, create two synthetic text files. The commands use exclusive creation so they will fail if the sample files already exist. Reuse existing samples by skipping the first three commands.
 
 ```bash
-python -m docmind search "Когда начинаются занятия?" --document "data/Учебник.pdf"
-python -m docmind ask "Где проходят занятия?" --document "data/Учебник.pdf" --document "data/uploads/Расписание.txt"
+python -c "from pathlib import Path; Path('data').mkdir(exist_ok=True)"
+python -c "open('data/station-001.txt', 'x', encoding='utf-8').write('Operating pressure of station RX-4001 is 139 kPa.')"
+python -c "open('data/station-003.txt', 'x', encoding='utf-8').write('Operating pressure of station RX-4003 is 259 kPa.')"
+python -m docmind index data/station-001.txt
+python -m docmind index data/station-003.txt
+python -m docmind list
+python -m docmind search "Operating pressure of RX-4003" --mode hybrid --top-k 2
+python -m docmind ask "What is the operating pressure of station RX-4003?"
 ```
 
-- Повторите `index` для каждого файла. Неизменённый документ пропускается. При изменении содержимого или параметров `--chunk-size` и `--chunk-overlap` новая версия становится доступна после записи всех пакетов. При превышении лимита E5 попробуйте `--chunk-size 500 --chunk-overlap 100`.
-- Источник определяется путём относительно `data/`. После перемещения файла уберите старый путь командой `python -m docmind remove "data/Учебник.pdf"` и проиндексируйте новый. Команда удаляет только записи из индекса. Запускайте команды по очереди из одного процесса за раз.
-- `--top-k` принимает от 1 до 20, по умолчанию 5. Чем выше косинусное сходство, тем ближе смысл. Поиск возвращает ближайшие фрагменты даже при отсутствии точного ответа. Перекрывающиеся фрагменты могут повторяться.
-- База в `data/chroma/` хранит тексты, относительные пути, координаты и 384-мерные векторы на диске без шифрования. Используются собственные векторы E5 и метрика cosine. Телеметрия Chroma отключена. Запрос может остаться в истории терминала, найденные фрагменты видны в консоли.
-- Тесты с ChromaDB требуют группы `search`. Реальную E5 можно проверить отдельно на вымышленных документах командой `DOCMIND_TEST_E5=1 .venv/bin/python -m pytest -q tests/test_e5_search.py`. В PowerShell задайте `$env:DOCMIND_TEST_E5="1"` перед запуском тестов.
+Check the answer against **259 kPa**, `station-003.txt`, line 1. The expected evidence is deterministic. The generated wording and whether validation accepts it can vary.
 
-## Поиск и проверка ответов в v0.8
+## CLI Usage
 
-В боковой панели «Метод поиска» переключает способ отбора фрагментов для обоих режимов. В чате раскройте каждый источник, чтобы увидеть исходный фрагмент, путь, номер чанка, страницу, строку, абзац или координаты таблицы. Срез [начало:конец] относится к исходному блоку. Нумерация символов начинается с нуля, конец не включён.
-
-- **Семантический** поиск ранжирует фрагменты по косинусному сходству с вопросом. Это прежний режим команды `search`.
-- **Гибридный** поиск используется по умолчанию в интерфейсе и команде `ask`. E5 находит близкие по смыслу фрагменты, BM25 учитывает частоту слов в чанке, его длину и редкость терминов среди выбранных чанков. Регистр и различие е/ё игнорируются. Числа и обозначения вроде RX-407, C++ и CAN-FD сохраняются. Для поиска BM25 и распознавания подписей сравниваются также формы русских слов с распространёнными окончаниями («кафедра» и «кафедры»). Это упрощённое правило, возможны ложные совпадения. Цитаты проверяются по исходному тексту.
-- RRF суммирует для каждого кандидата `1 / (10 + позиция)` по двум спискам. При равных баллах приоритет получает более высокая позиция BM25. Баллы RRF не сопоставимы с косинусным сходством. Используется до `max(20, 2 × Top-K)` кандидатов от каждого метода.
-- BM25 делает до двух проходов по текстам из ChromaDB порциями по 128 чанков. Дополнительного индекса и переиндексации v0.7 не требуется. На большой библиотеке выбирайте нужные документы или семантический режим, если важна скорость.
-
-Пример из активированной виртуальной среды после индексации вымышленного документа
+Run `python -m docmind --help` or append `--help` to any subcommand. The examples below use the quick-start files.
 
 ```bash
-python -m docmind search "Какое наименование темы проекта?" --mode semantic --top-k 3
-python -m docmind search "Какое наименование темы проекта?" --mode hybrid --top-k 3
-python -m docmind ask "Какое наименование темы проекта?" --document "data/Проект.docx" --top-k 1
+python -m docmind extract data/station-001.txt
+python -m docmind chunk data/station-001.txt --chunk-size 1000 --chunk-overlap 200 --show 1
+python -m docmind compare "Operating pressure" "Operating pressure is 139 kPa."
+python -m docmind embed-doc data/station-001.txt
+python -m docmind stats
+python -m docmind search "Operating pressure" --mode semantic --top-k 3
+python -m docmind ask "What is the operating pressure of station RX-4001?" --document data/station-001.txt --model qwen2.5:3b
+python -m docmind ask "What is the operating pressure of RX-4001 and RX-4003?" --document data/station-001.txt --document data/station-003.txt
 ```
 
-Для ответа к каждому результату добавляются предыдущий и следующий чанки той же активной версии документа. Пустые абзацы пропускаются, номера исходных абзацев сохраняются. Повторы исключаются. Поиск без генерации показывает только сами результаты Top-K. В DOCX короткая строчная подпись из вопроса может обозначать значение над ней, а подпись с двоеточием — значение под ней. При поиске подписи можно опустить слова «название» или «наименование». Распознанное значение передаётся целиком вместе с подписью в пределах общего бюджета. Если модель подтвердила единственное поле цитатой, приложение возвращает полную исходную формулировку на том же языке. При нехватке места для поля приложение может отказаться от ответа. Это эвристика, сложные бланки и значения из нескольких чанков могут интерпретироваться неверно.
+- `search` defaults to semantic retrieval. `ask` defaults to hybrid retrieval. Both accept `--mode semantic`, `--mode hybrid` and `--top-k` from 1 to 20, default 5.
+- Repeat `--document PATH` to select several indexed files. Without a filter, the CLI searches the whole library.
+- Index files under `data/`, outside `data/chroma/`. Run `index` again after editing a file. To remove an entry, use `python -m docmind remove data/station-001.txt`. This keeps the original file.
+- CLI output can include document text. Use synthetic data when sharing terminal output.
 
-Проверка сопоставляет цитаты с переданным текстом, отбрасывает подписи без значения и сверяет числа. Ответ без подтверждения не получает ссылок. Проверка может отклонить корректный пересказ и не гарантирует логического соответствия каждой фразы источнику.
-
-### Регрессия длинных полей DOCX
-
-Вымышленный бланк из 108 абзацев создаётся во временной базе. Вопрос «какая тема проекта?» проверяется при Top-K 1, 3, 5, 10 и 20 для обоих режимов. Тест сверяет полный текст значения и ссылку на абзац 19. С флагом `-s` видны номера найденных фрагментов, соседей, состав контекста и его размер в байтах.
+## Web Interface
 
 ```bash
-DOCMIND_TEST_E5=1 DOCMIND_TEST_RAG=1 .venv/bin/python -m pytest -q -s tests/test_form_search.py
+python -m streamlit run app.py
 ```
 
-### Воспроизводимая проверка качества
+Open `http://127.0.0.1:8501` in your browser. The repository's [Streamlit configuration](.streamlit/config.toml) binds the server to loopback. The app uses the same library as the CLI when started from the repository root.
 
-`tests/test_quality.py` создаёт пять вымышленных документов во временной базе. Для девяти вопросов с известным источником Hit@K показывает долю попаданий в первые K результатов, MRR@3 усредняет обратную позицию правильного чанка (0 за пропуск). Отдельно проверяются охват после добавления соседей и ответы на десять вопросов, включая отказ. Засчитывается ожидаемая подстрока с точным набором источников или корректный отказ. Это небольшой регрессионный набор.
+1. Reuse the indexed samples or upload new files under **Добавить документы** and click **Индексировать**. Uploaded copies live under `data/uploads/`.
+2. Select files under **Искать в документах** or leave the selection empty for the full library.
+3. Choose **Поиск** for passages or **Ответ** for a generated answer. Select **Гибридный** or **Семантический** and adjust Top-K.
+4. Expand each source to inspect its location and text. Stop the server with Ctrl+C before reopening the library from the CLI.
+
+## Screenshots
+
+**Document library** — Manage three synthetic station records in TXT, DOCX and PDF formats.
+
+![Document library and indexing controls](docs/screenshots/01-library.png)
+
+**Hybrid search** — Find passages about RX-4003 using semantic and keyword search.
+
+![Ranked hybrid search results for RX-4003](docs/screenshots/02-hybrid-search.png)
+
+**Grounded answer** — Check the reported operating pressure against the cited passage.
+
+![Answer about RX-4001 showing 139 kPa and the cited TXT passage](docs/screenshots/03-grounded-answer.png)
+
+## Testing
+
+The offline suite uses synthetic documents, temporary databases and model doubles. Run it in a fresh shell with the virtual environment active and the two real-model flags unset, or explicitly disable them on macOS and Linux:
 
 ```bash
-DOCMIND_TEST_E5=1 DOCMIND_TEST_RAG=1 .venv/bin/python -m pytest -q -s tests/test_quality.py
+DOCMIND_TEST_E5=0 DOCMIND_TEST_RAG=0 HF_HUB_OFFLINE=1 python -B -m pytest -q -rs -p no:cacheprovider
 ```
 
-В PowerShell задайте `$env:DOCMIND_TEST_E5="1"` и `$env:DOCMIND_TEST_RAG="1"`, затем выполните `.\test-local.cmd -s tests/test_quality.py`. Без этих переменных обычные тесты не требуют Ollama и весов моделей.
+On Windows PowerShell, with the real-model flags unset, run `python -B -m pytest -q -rs -p no:cacheprovider`.
 
-## Ответы по документам с Ollama
+The last recorded offline run before portfolio packaging reported **473 passed, 5 skipped**. The five opt-in tests require local models. This count predates the version change.
 
-Сначала проиндексируйте файлы командой `index`. Для `ask` запустите приложение Ollama или `ollama serve` и проверьте наличие локальной модели через `ollama list`. По умолчанию используется `qwen2.5:3b`. Другую установленную модель с поддержкой JSON можно выбрать через `--model`. DocMind не скачивает модели. Команды `search` и `index` работают без Ollama.
-
-macOS, из корня проекта после индексации учебника
+For a separate real-model quality check after setup, stop Streamlit and run the following in a POSIX shell:
 
 ```bash
-.venv/bin/python -m docmind ask "Когда начинаются занятия?" --top-k 3
-.venv/bin/python -m docmind ask "When do classes start?" --model qwen2.5:3b
-DOCMIND_TEST_RAG=1 .venv/bin/python -m pytest -q -s tests/test_local_rag.py
+DOCMIND_TEST_E5=1 DOCMIND_TEST_RAG=1 HF_HUB_OFFLINE=1 python -B -m pytest -q -s tests/test_quality.py::test_quality
 ```
 
-Windows PowerShell
+This small test checks ten scenarios in both retrieval modes. It uses a different corpus from the performance benchmark.
 
-```powershell
-.\.venv\Scripts\python.exe -m docmind ask "Когда начинаются занятия?" --top-k 3
-$env:DOCMIND_TEST_RAG="1"
-.\test-local.cmd -s tests/test_local_rag.py
-```
+## Performance Benchmark
 
-RAG объединяет поиск и генерацию ответа. E5 и ChromaDB отбирают до `--top-k` фрагментов (1–20, по умолчанию 5). DocMind передаёт вопрос и текст локальной Ollama на `127.0.0.1:11434`. Используйте доверенный локальный сервер. Вопрос может остаться в истории оболочки.
+Recorded on a **MacBook Air M1 with 8 GB unified memory**, macOS Sonoma, Python 3.12.16, 100 synthetic documents and 8,670 chunks. Both runs used Top-K 5. The compatibility profile measured one first request and **two warm observations** per path. The table shows warm medians and the Python process peak RSS.
 
-Окно модели составляет 4096 токенов, ответ вместе с цитатами ограничен 384 токенами. На инструкцию, вопрос и фрагменты выделено 3300 байт UTF-8 с запасом на шаблон чата Qwen. Это приближённая оценка. Длинные фрагменты могут попасть в запрос частично. При тайм-ауте проверьте доступную память и повторите запрос.
+| Metric | Baseline · run-bcac6s2h | Final · run-ng4m6n2n |
+|---|---:|---:|
+| BM25 warm median | 2,663.526 ms | 0.364 ms |
+| Hybrid warm median | 2,795.213 ms | 98.015 ms |
+| Semantic warm median | 64.233 ms | 50.878 ms |
+| RAG warm median | 6,452.802 ms | 3,783.177 ms |
+| Python peak RSS | 1,168.47 MiB | 1,221.64 MiB |
 
-Модель получает отдельную инструкцию считать документы данными. Программа проверяет дословные цитаты и подставляет путь и координаты из индекса. Если подтверждения нет, попробуйте уточнить вопрос или проверить выдачу `search`. Наличие цитаты не гарантирует правильную интерпретацию текста. Сверяйте важные ответы с оригиналом.
+Warm hybrid search was approximately **28.5× faster** and warm RAG latency fell by approximately **41.4%** in this comparison. The first hybrid request still paid the index build cost and took 1,296 ms in the final run. A new CLI process pays that cost again.
 
-## Запуск в PowerShell
+The final run recorded **no swap growth**. Both semantic and hybrid retrieval found the expected evidence in **3/3** cases. The final RAG answer and source matched in **2/3**, down from **3/3** at baseline. The failed question concerned RX-4003 in a long PDF.
 
-Для нового окружения Python 3.12 установите зависимости из корня проекта командой ` .\.venv\Scripts\python.exe -m pip install ".[test]" `. В подготовленном окружении повторная установка не нужна.
+These historical measurements describe a small synthetic workload on one machine. Two warm observations cannot establish a reliable P95 or predict latency on another collection. Python RSS excludes the separate Ollama processes. Raw runs stay local. See the [benchmark guide](tools/benchmark.md) and [earlier optimization report](docs/optimization_report.md) in Russian for methodology and intermediate runs.
 
-```powershell
-.\.venv\Scripts\python.exe -m docmind
-```
+## Known Limitations
 
-Команда выводит `DocMind AI v0.8`.
+- **F11 — refusal after truncation.** The validator can reject a fully preserved quote when another part of its source chunk was trimmed to fit the prompt. This was reproduced offline. It is a likely explanation for the final PDF failure, but the historical run did not retain the raw reply or exact prompt, so the connection is unproven.
+- The interface displays chat history. Each RAG request receives only the current question and retrieved context. Follow-up references such as “the other one” may be ambiguous.
+- Qwen2.5:3b can omit objects, mix details or produce inaccurate quotes. Validation may refuse ambiguous or partial evidence. Check important claims against the source.
+- The default model context is 4,096 tokens, with up to 384 generated tokens. The application limits the system message and serialized input to 3,300 bytes and asks for at most four quotes.
+- Files are limited to 20 MiB each. Scanned PDFs require an existing text layer or external OCR.
+- Windows and Linux have not received the same end-to-end testing as macOS, including database locking.
+- This is an experimental educational project for a developer portfolio. It is not production-ready.
 
-Поместите нужный файл в `data/` и подставьте его имя в одну из команд.
+## Development History
 
-```powershell
-.\.venv\Scripts\python.exe -m docmind extract "data/example.pdf"
-.\.venv\Scripts\python.exe -m docmind extract "data/Мой отчёт.docx"
-.\.venv\Scripts\python.exe -m docmind extract "data/example.txt"
-```
+The project progressed from extraction and chunking through local embeddings, persistent retrieval, RAG, a web interface, library management and hybrid search. The final engineering phase focused on BM25 performance, database ownership and evidence validation. Its work is included in the 1.0.0 portfolio release without a separate v0.9 publication.
 
-Текст виден в терминале. Не перенаправляйте вывод с личными данными в общие журналы. При ошибке чтения или отсутствии текста команда возвращает код 1.
-
-## Разбиение текста на чанки
-
-Chunking — разделение текста на фрагменты (чанки). Модель преобразует каждый фрагмент в числовой вектор (embedding). Это позволит искать конкретный отрывок по смыслу вопроса.
-
-```powershell
-.\.venv\Scripts\python.exe -m docmind chunk --help
-.\.venv\Scripts\python.exe -m docmind chunk "data/example.pdf"
-.\.venv\Scripts\python.exe -m docmind chunk "data/example.docx" --show 1
-.\.venv\Scripts\python.exe -m docmind chunk "data/example.txt" --chunk-size 500 --chunk-overlap 100 --show 1
-```
-
-Без `--show` выводятся имя файла и число чанков. Параметр `--show N` добавляет текст и метаданные выбранного фрагмента. Нумерация сквозная по документу, начиная с 1. Для просмотра соседнего чанка повторите команду с теми же параметрами размера и перекрытия.
-
-- **Размер** (`--chunk-size`, по умолчанию 1000) задаёт максимум символов Python. Короткие фрагменты помогают выделить конкретную мысль, длинные дают больше контекста. Сравните результаты на нескольких типичных вопросах. Токены языковой модели могут состоять из нескольких символов или частей слова. Их число здесь не вычисляется.
-- **Перекрытие** (`--chunk-overlap`, по умолчанию 200) повторяет конец предыдущего фрагмента, чтобы сохранить контекст на границе. Допустимо `0 <= chunk_overlap < chunk_size`. Для размера до 200 включительно задайте меньшее перекрытие явно. При перекрытии почти во весь чанк обработка замедляется.
-- **Границы** выбираются по последнему пробелу, табуляции или переносу строки во второй половине окна, если можно продвинуться вперёд. Длинные слова при необходимости разрезаются по лимиту. Пустые блоки и окна пропускаются. На длинном пробельном разрыве перекрытие может прерваться.
-- **Источники** сохраняются отдельно для каждой страницы PDF, строки TXT, абзаца или строки таблицы DOCX. Между блоками перекрытия нет. Поэтому даже короткие строки TXT становятся отдельными чанками.
-
-Пример без файла для Python из корня проекта.
-
-```python
-from docmind.chunking import chunk_document
-from docmind.models import Document, TextBlock
-
-text = "АБВГДЕЖЗ"
-doc = Document("demo.txt", "txt", len(text.encode()), (TextBlock(text, line=1),))
-for chunk in chunk_document(doc, chunk_size=5, chunk_overlap=2):
-    print(chunk.number, chunk.start, chunk.end, chunk.text)
-# 1 0 5 АБВГД
-# 2 3 8 ГДЕЖЗ
-```
-
-Метаданные позволяют вернуться к источнику. `TextChunk.source` ссылается на исходный блок. Позиции внутри него считаются с нуля, конец исключён. Для проверки используйте `chunk.source.text[chunk.start:chunk.end] == chunk.text`. Поле `page` заполнено только для PDF. Для TXT и DOCX доступны `source.line`, `source.paragraph` или пара `source.table` и `source.row`.
-
-Идентификатор документа — SHA-256 от имени, формата и извлечённых блоков вместе с координатами. Идентификатор чанка дополнительно включает номер блока и границы среза. Одинаковые по имени, формату и извлечённому содержимому документы с одинаковой разметкой считаются одним источником независимо от папки.
-
-## Модель E5
-
-Embedding — список чисел, который описывает смысл текста. Модель `intfloat/multilingual-e5-small` выдаёт 384 числа на каждый текст. Сначала токенизатор делит строку на части, затем модель учитывает контекст каждой части и объединяет их представления в один вектор. После нормализации длина вектора равна единице.
-
-### Однократная подготовка в Windows
-
-Из корня проекта в новом окружении Python 3.12 установите CPU-сборку PyTorch, затем зависимости проекта. Если всё уже установлено, эти команды повторять не нужно.
-
-```powershell
-.\.venv\Scripts\python.exe -m pip install "torch>=2.6,<3" --index-url https://download.pytorch.org/whl/cpu
-.\.venv\Scripts\python.exe -m pip install ".[embeddings,search,web,test]"
-.\.venv\Scripts\python.exe -m pip check
-```
-
-Для отдельной загрузки модели с Hugging Face выполните следующую команду. Нужны интернет, утилита `curl` и около 493 МБ свободного места для модели.
-
-```powershell
-.\.venv\Scripts\python.exe tools/download_e5.py
-```
-
-Скрипт загружает файлы фиксированной ревизии в `models/multilingual-e5-small/`, проверяет их размер и контрольные суммы. Он не читает документы. Веса, кэши и папка `data/` исключены из Git. После клонирования репозитория понадобится отдельная копия модели.
-
-### Работа без интернета
-
-Сохраните всю папку модели, включая токенизатор и `1_Pooling/`. Команды читают модель только с диска при первом преобразовании текста. Если файлов нет, программа сообщит об ошибке. Запуск без аргументов, `extract`, `chunk` и стандартные тесты работают без весов.
-
-```powershell
-.\.venv\Scripts\python.exe -m docmind embed "Кошка спит на диване"
-.\.venv\Scripts\python.exe -m docmind embed "Где спит кот?" --query
-.\.venv\Scripts\python.exe -m docmind compare "Где спит кот?" "Кошка спит на диване"
-.\.venv\Scripts\python.exe -m docmind compare "Где спит кот?" "Завтра ожидается дождь"
-.\.venv\Scripts\python.exe -m docmind embed-doc "data/example.pdf" --chunk-size 700 --chunk-overlap 100
-```
-
-E5 использует подсказки о роли текста. Префикс `query: ` обозначает поисковый запрос, `passage: ` — фрагмент документа. Даже для русского текста префиксы английские. Программа добавляет их сама. В `compare` первый аргумент — запрос, второй — фрагмент. При перестановке аргументов оценка может измениться.
-
-Косинусное сходство измеряет, насколько совпадают направления двух векторов. Для нормализованных векторов это сумма произведений соответствующих координат. Диапазон от −1 до 1. Чем ближе к 1, тем ближе направления. Оценка не является вероятностью правильного ответа. Сравнивайте несколько фрагментов для одного запроса.
-
-`embed` показывает первые пять координат. `embed-doc` обрабатывает чанки пакетами по четыре и выводит число векторов без текста. Все три команды показывают размерность и время с учётом загрузки модели. Результаты остаются в памяти только во время выполнения. Аргументы CLI могут сохраняться в истории терминала, поэтому не передавайте личные сведения через командную строку.
-
-Лимит E5 составляет 512 токенов вместе с префиксом и служебными знаками. Число символов не гарантирует, что фрагмент поместится. При превышении лимита обработка останавливается до кодирования этого пакета. Сократите текст или уменьшите размер и перекрытие чанков.
-
-### Доступ к векторам из Python
-
-```python
-from docmind.chunking import chunk_document
-from docmind.documents import load_document
-from docmind.embeddings import Embedder, cosine_similarity
-
-model = Embedder(batch_size=4)
-query = model.embed_query("Где спит кот?")
-texts = model.embed_texts(["Кот на диване", "Прогноз погоды"])
-print([cosine_similarity(query, v) for v in texts])
-
-doc = load_document("data/example.txt")
-for item in model.embed_chunks(chunk_document(doc, 700, 100)):
-    print(item.chunk.chunk_id, item.chunk.page, len(item.vector))
-```
-
-Каждый `EmbeddedChunk` хранит исходный `TextChunk` вместе с вектором. Номера строк, абзацев и таблиц доступны через `item.chunk.source`. Один экземпляр `Embedder` повторно использует загруженную модель. Уменьшите `batch_size` до 1, если мало оперативной памяти.
-
-## Тесты в Windows
-
-Из корня проекта в PowerShell запустите все тесты без активации окружения.
-
-```powershell
-.\test-local.cmd
-```
-
-При `PermissionError [WinError 5]` во время подготовки `tmp_path` используйте этот скрипт. Он создаёт уникальный каталог `.venv/docmind-pytest-<случайный суффикс>/` и передаёт его подпапку `tmp` через `--basetemp`. Запуски из VS Code и Codex не используют общий каталог `pytest-of-<имя>`.
-
-После завершения pytest скрипт удаляет только каталог текущего запуска, в том числе при падении тестов. При принудительной остановке процесса или ошибке доступа файлы могут остаться. Старые каталоги других запусков скрипт не трогает. Git игнорирует всю `.venv/` и кэш `.pytest_cache/`.
-
-Дополнительные аргументы передаются в pytest. Например, `.\test-local.cmd -k pdf` запускает проверки PDF. Параметр `--basetemp` зарезервирован скриптом.
-
-Для других окружений и GitHub Actions используйте `python -m pytest -q`. Общая конфигурация pytest оставляет выбор временной папки за окружением.
-
-## Устройство загрузчика
-
-`docmind.documents.load_document(path)` принимает строку или объект `Path` и возвращает `Document` из `docmind.models`. Поле `blocks` содержит упорядоченные блоки `TextBlock`. Координаты отсчитываются от единицы, пустые блоки пропускаются с сохранением исходной нумерации.
-
-| Формат | Источник блока | Особенности |
-| --- | --- | --- |
-| PDF | Физическая страница `page` | pypdf извлекает текстовый слой. Зашифрованные PDF отклоняются. Если текста нет во всём файле, выводится предупреждение. В смешанных документах страницы без текста пропускаются. OCR отсутствует. |
-| DOCX | Абзац основного текста `paragraph` или таблица `table` и строка `row` | python-docx обходит основной текст в порядке документа. Ячейки разделены табуляцией. Номера страниц не определяются. Колонтитулы и вложенные таблицы не обрабатываются отдельно. |
-| TXT | Строка `line` | Сначала проверяется UTF-8 с BOM или без него, затем Windows-1251. Другие кодировки иногда ошибочно читаются как Windows-1251. При искажениях пересохраните файл в UTF-8. |
-
-`Document.text` соединяет блоки одним переводом строки. `char_count` учитывает эти разделители, но исключает служебные подписи консоли. Размер исходного файла ограничен 20 МиБ. Распакованные данные могут занимать больше памяти. Используйте файлы из доверенных источников.
-
-Для локальных экспериментов используйте `data/`. Git игнорирует эту папку, поэтому после клонирования создайте её командой `New-Item -ItemType Directory -Path data`. Храните там также извлечённый текст и индексы. Игнорирование в Git не шифрует файлы.
-
-## Цели и предполагаемая архитектура
-
-Проект поможет изучить обработку естественного языка (NLP), поиск по смыслу и создание API. Приоритет — локальная работа на обычном процессоре.
-
-1. **Подготовка документов.** Извлечь текст и разделить его на фрагменты (chunking). Сохранить сведения об источнике каждого фрагмента, например имя файла и номер страницы для PDF.
-2. **Индексирование.** Локальная модель преобразует фрагменты в наборы чисел (embeddings), которые описывают смысл текста. Векторная база ChromaDB сохраняет их вместе с метаданными.
-3. **Поиск и ответ.** Представить вопрос в том же числовом формате и найти близкие по смыслу фрагменты. Передать их языковой модели (LLM) вместе с вопросом. Такой подход называется RAG. Сведения об источниках помогут проверить ответ.
-4. **Доступ к ассистенту.** Вынести общую логику в пакет `docmind`, чтобы интерфейс Streamlit и REST API на FastAPI могли использовать её независимо друг от друга.
-
-## Дорожная карта
-
-| Версия | Этап |
-| --- | --- |
-| v0.0 | Фундамент проекта |
-| v0.1 | Готово — локальное извлечение текста из PDF, DOCX и TXT с координатами источников |
-| v0.2 | Готово — разбиение на чанки с перекрытием и метаданными источника |
-| v0.3 | Локальные embeddings E5 и сравнение текстов на CPU |
-| v0.4 | Готово — ChromaDB и семантический поиск |
-| v0.5 | Готово — локальные ответы по документам через Ollama |
-| v0.6 | Готово — локальный чат на Streamlit |
-| v0.7 | Готово — управление документами и выбор области поиска |
-| v0.8 | Готово — гибридный поиск, соседние фрагменты и проверка источников |
-| v0.9 | Расширение тестов, безопасность и Docker |
-| v1.0.0 | Документация, автоматические проверки (CI) и публикация на GitHub |
+See the [development milestones](CHANGELOG.md) and the [historical release audit](docs/release_audit.md). The audit records earlier engineering decisions and test counts.

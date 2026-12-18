@@ -21,7 +21,13 @@ st.set_page_config(page_title="DocMind AI · Чат", page_icon=":material/auto_
 Message = tuple[str, str, tuple[tuple[str, str], ...]]
 
 
-@st.cache_resource(show_spinner=False)
+def release_resources(resources: tuple[ChromaStore, Embedder, RLock]) -> None:
+    store, _, lock = resources
+    with lock:
+        store.close()
+
+
+@st.cache_resource(show_spinner=False, on_release=release_resources)
 def resources(root: Path) -> tuple[ChromaStore, Embedder, RLock]:
     # Одна модель и один индекс на процесс. Вкладки используют их по очереди.
     return ChromaStore(root), Embedder(), RLock()
@@ -104,9 +110,19 @@ def sidebar(store: ChromaStore, model: Embedder, lock: RLock) -> tuple[int, list
     selected = st.session_state.get("scope", [])
     if any(key not in counts for key in selected):
         st.session_state.scope = [key for key in selected if key in counts]
-        st.info("Выбор обновлён. Без выбранных файлов поиск идёт по всей библиотеке.")
+        st.session_state.scope_lost = not st.session_state.scope
+        if st.session_state.scope:
+            st.info("Недоступные документы исключены из выбора.")
     sources = st.multiselect("Искать в документах", list(counts), key="scope",
-                             placeholder="Вся библиотека", disabled=not counts)
+                             placeholder="Выберите документы" if st.session_state.get("scope_lost")
+                             else "Вся библиотека", disabled=not counts)
+    if sources:
+        st.session_state.scope_lost = False
+    elif st.session_state.get("scope_lost"):
+        st.warning("Выбранные документы больше недоступны. Выберите документы заново.")
+        if st.button("Искать по всей библиотеке", key="use_all", disabled=not counts):
+            st.session_state.scope_lost = False
+            st.rerun()
     mode = st.radio("Режим", ["Ответ", "Поиск"], horizontal=True,
                     help="Поиск показывает фрагменты без обращения к Ollama.")
     method = st.radio("Метод поиска", ["Гибридный", "Семантический"], horizontal=True,
@@ -166,9 +182,10 @@ def main() -> None:
     for message in history:
         display(message)
 
-    question = st.chat_input("Задайте вопрос по документам", disabled=not store.active,
+    blocked = not store.active or st.session_state.get("scope_lost", False)
+    question = st.chat_input("Задайте вопрос по документам", disabled=blocked,
                              max_chars=1000)
-    if not question or not question.strip():
+    if blocked or not question or not question.strip():
         return
     history.append(("user", question.strip(), ()))
     display(history[-1])
